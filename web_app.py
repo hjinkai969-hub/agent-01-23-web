@@ -164,11 +164,10 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="ignore")
             last_err = RuntimeError(f"{model} -> HTTP {exc.code}: {detail[:180]}")
-            if exc.code in (400, 404):
+            if exc.code in (400, 404, 429, 503):
                 continue
             raise last_err from exc
 
-    raise last_err or RuntimeError("所有 Gemini 候選模型皆無法生成文字")
 
 
 def _call_openai_compatible_api(
