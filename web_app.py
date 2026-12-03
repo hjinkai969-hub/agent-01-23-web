@@ -104,6 +104,8 @@ def _clean_messages(msgs: list[dict[str, Any]]) -> list[dict[str, str]]:
 def _discover_gemini_models(api_key: str) -> list[str]:
     env_model = os.environ.get("GEMINI_MODEL", "").strip()
     discovered: list[str] = [env_model] if env_model else []
+    blocked_tokens = ("tts", "audio", "image", "imagen", "veo", "live", "embedding")
+
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
     try:
         req = urllib.request.Request(url, method="GET")
@@ -115,7 +117,8 @@ def _discover_gemini_models(api_key: str) -> list[str]:
                 continue
             raw_name = str(item.get("name", ""))
             short_name = raw_name.removeprefix("models/").strip()
-            if "gemini" in short_name and "embedding" not in short_name:
+            lower_name = short_name.lower()
+            if "gemini" in lower_name and not any(tok in lower_name for tok in blocked_tokens):
                 discovered.append(short_name)
     except Exception:
         pass
@@ -161,11 +164,11 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="ignore")
             last_err = RuntimeError(f"{model} -> HTTP {exc.code}: {detail[:180]}")
-            if exc.code == 404:
+            if exc.code in (400, 404):
                 continue
             raise last_err from exc
 
-    raise last_err or RuntimeError("所有 Gemini 候選模型皆回傳 404")
+    raise last_err or RuntimeError("所有 Gemini 候選模型皆無法生成文字")
 
 
 def _call_openai_compatible_api(
