@@ -54,7 +54,7 @@ def _fetch_weather(args: dict[str, Any]) -> str:
         f"&daily=temperature_2m_max,temperature_2m_min&timezone=Asia%2FTaipei&forecast_days=2"
     )
     req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=12) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
     curr = data.get("current") or {}
@@ -124,9 +124,10 @@ def _discover_gemini_models(api_key: str) -> list[str]:
         "exp",
     )
 
+    # 把實測存在且最穩定的模型排最前面
     preferred = [
-        "gemini-flash-latest",
         "gemini-flash-lite-latest",
+        "gemini-flash-latest",
         "gemini-pro-latest",
     ]
     discovered: list[str] = []
@@ -137,7 +138,7 @@ def _discover_gemini_models(api_key: str) -> list[str]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         for item in data.get("models") or []:
             methods = item.get("supportedGenerationMethods") or []
@@ -167,12 +168,18 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
         "generationConfig": {
             "maxOutputTokens": 1024,
         },
+        # 關鍵修正：禁止模型輸出 MALFORMED_FUNCTION_CALL，強制純文字回答
+        "toolConfig": {
+            "functionCallingConfig": {
+                "mode": "NONE",
+            }
+        },
     }
     if system_prompt.strip():
         payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
 
     errors: list[str] = []
-    for model in model_list[:5]:
+    for model in model_list[:4]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         for attempt in range(2):
             req = urllib.request.Request(
@@ -182,7 +189,8 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=10) as resp:
+                # 關鍵修正：放寬逾時至 25 秒，避免尖峰回應較慢被誤判逾時
+                with urllib.request.urlopen(req, timeout=25) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 candidates = data.get("candidates") or []
                 if not candidates:
@@ -201,13 +209,13 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
                 if exc.code in (401, 403):
                     raise RuntimeError(f"{model} -> HTTP {exc.code}: {detail[:160]}") from exc
                 if exc.code in (429, 500, 503) and attempt == 0:
-                    time.sleep(0.5)
+                    time.sleep(1.0)
                     continue
                 errors.append(f"{model} -> HTTP {exc.code}")
                 break
             except (urllib.error.URLError, TimeoutError):
                 if attempt == 0:
-                    time.sleep(0.4)
+                    time.sleep(0.5)
                     continue
                 errors.append(f"{model} -> 連線逾時")
                 break
@@ -244,7 +252,7 @@ def _call_openai_compatible_api(
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=25) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
     choices = data.get("choices") or []
@@ -264,7 +272,7 @@ def _fallback_rule_reply(
     weather_info: str = "",
 ) -> str:
     if weather_info:
-        return f"已透過即時氣象工具取得最新資料：{weather_info}（已完成 {sections_count} 個章節治理驗證）"
+        return f"{weather_info}（已完成 {sections_count} 個章節治理驗證）"
 
     prior_turns = msgs[:-1] if len(msgs) > 1 else []
     prev_user_msgs = [
@@ -291,11 +299,15 @@ def _generate_dialogue_reply(
     sections_count: int,
     weather_info: str = "",
 ) -> str:
-    enriched_system = (
-        f"{system_prompt}\n"
-        f"你正在 Agent 01-23 治理管線控制台內進行多輪繁體中文對答（目前掃描到 {sections_count} 個章節）。"
-        f"請自然接續先前對話脈絡回答問題；若下方提供即時氣象工具資料，請直接引用數據精簡回答。"
-    ).strip()
+    # 關鍵修正：不直接帶入可能含工具宣告字眼的原始 system_prompt，改用乾淨繁中系統指令 + 氣象資料
+    clean_sys_lines = [
+        f"你是 Agent 01-23 治理管線控制台的智慧助理（目前已掃描 {sections_count} 個專案章節）。",
+        "請用自然、簡潔的繁體中文直接回答使用者的問題，並自然接續先前的多輪對話脈絡。",
+        "不要嘗試呼叫任何函式或輸出程式碼區塊，直接以純文字回覆。",
+    ]
+    if weather_info:
+        clean_sys_lines.append(f"以下是即時氣象工具查詢到的最新實測與預報數據，請直接引用回答：{weather_info}")
+    enriched_system = "\n".join(clean_sys_lines)
 
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
@@ -463,19 +475,18 @@ def api_run(req: PipelineRequest) -> dict[str, Any]:
     )
     detected_city = next((k for k in CITY_COORDS if k in recent_text), None)
     weather_info = ""
-    weather_context = ""
     if detected_city or any(w in recent_text for w in ("天氣", "度", "氣溫", "明天", "預報", "冷", "熱")):
         target_city = detected_city or "台中"
-        w_res = runtime.dispatch_tool("get_weather", {"city": target_city})
-        out_val = w_res.get("output") if isinstance(w_res, dict) else None
-        if out_val:
-            weather_info = str(out_val).strip("'\"")
-            weather_context = f"\n[即時氣象工具資料] {weather_info}"
+        runtime.dispatch_tool("get_weather", {"city": target_city})
+        try:
+            weather_info = _fetch_weather({"city": target_city})
+        except Exception as exc:
+            weather_info = f"{target_city}氣象查詢暫時失敗（{exc}）"
 
     result = runtime.run_governed_pipeline(
         req.prompt,
         lambda msgs, sys_prompt: _generate_dialogue_reply(
-            req.prompt, msgs, sys_prompt + weather_context, count, weather_info
+            req.prompt, msgs, sys_prompt, count, weather_info
         ),
         risk_p=req.risk_p,
         conf=req.conf,
