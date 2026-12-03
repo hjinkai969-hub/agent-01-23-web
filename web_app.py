@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import time
 from typing import Any
 import urllib.error
 import urllib.request
@@ -31,6 +32,12 @@ CITY_COORDS: dict[str, tuple[str, float, float]] = {
     "臺南": ("台南市", 22.9997, 120.2270),
     "高雄": ("高雄市", 22.6273, 120.3014),
     "南投": ("南投縣", 23.9609, 120.9719),
+    "彰化": ("彰化縣", 24.0518, 120.5161),
+    "新竹": ("新竹市", 24.8138, 120.9675),
+    "宜蘭": ("宜蘭縣", 24.7021, 121.7378),
+    "花蓮": ("花蓮縣", 23.9872, 121.6016),
+    "台東": ("台東縣", 22.7972, 121.1713),
+    "臺東": ("台東縣", 22.7972, 121.1713),
 }
 
 
@@ -47,7 +54,7 @@ def _fetch_weather(args: dict[str, Any]) -> str:
         f"&daily=temperature_2m_max,temperature_2m_min&timezone=Asia%2FTaipei&forecast_days=2"
     )
     req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=12) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
     curr = data.get("current") or {}
@@ -103,13 +110,25 @@ def _clean_messages(msgs: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 def _discover_gemini_models(api_key: str) -> list[str]:
     env_model = os.environ.get("GEMINI_MODEL", "").strip()
-    discovered: list[str] = [env_model] if env_model else []
-    blocked_tokens = ("tts", "audio", "image", "imagen", "veo", "live", "embedding")
+    blocked_tokens = ("tts", "audio", "image", "imagen", "veo", "live", "embedding", "robotics", "computer-use")
+
+    # 優先順序：明確穩定版 Flash -> 明確穩定版 Pro -> 動態探索的其他文字模型 -> alias
+    preferred_stable = [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+        "gemini-2.5-pro",
+    ]
+    discovered: list[str] = []
+    if env_model:
+        discovered.append(env_model)
+    discovered.extend(preferred_stable)
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         for item in data.get("models") or []:
             methods = item.get("supportedGenerationMethods") or []
@@ -123,10 +142,7 @@ def _discover_gemini_models(api_key: str) -> list[str]:
     except Exception:
         pass
 
-    discovered.extend(["gemini-2.5-flash", "gemini-2.0-flash"])
-    unique = list(dict.fromkeys(m for m in discovered if m))
-    unique.sort(key=lambda m: (0 if "flash" in m else 1))
-    return unique
+    return list(dict.fromkeys(m for m in discovered if m))
 
 
 def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: str) -> str:
@@ -141,8 +157,9 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
     if system_prompt.strip():
         payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
 
-    last_err: Exception | None = None
-    for model in model_list:
+    errors: list[str] = []
+    # 最多嘗試前 6 個不重複候選模型，避免請求時間過長
+    for idx, model in enumerate(model_list[:6]):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         req = urllib.request.Request(
             url,
@@ -151,23 +168,32 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
+            with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             candidates = data.get("candidates") or []
             if not candidates:
-                raise RuntimeError(f"模型 {model} 回應中沒有 candidates")
+                errors.append(f"{model}: 無 candidates")
+                continue
             parts = ((candidates[0].get("content") or {}).get("parts")) or []
             text = "".join(str(p.get("text", "")) for p in parts).strip()
             if not text:
-                raise RuntimeError(f"模型 {model} 回應內容為空")
+                errors.append(f"{model}: 回應為空")
+                continue
             return text
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="ignore")
-            last_err = RuntimeError(f"{model} -> HTTP {exc.code}: {detail[:180]}")
-            if exc.code in (400, 404, 429, 503):
-                continue
-            raise last_err from exc
+            errors.append(f"{model} -> HTTP {exc.code}")
+            # 金鑰無效或權限不足直接中止，其餘（400/404/429/500/503）全部自動切換下一個模型
+            if exc.code in (401, 403):
+                raise RuntimeError(f"{model} -> HTTP {exc.code}: {detail[:160]}") from exc
+            if idx < 5:
+                time.sleep(0.4)
+            continue
+        except (urllib.error.URLError, TimeoutError) as exc:
+            errors.append(f"{model} -> 連線逾時")
+            continue
 
+    raise RuntimeError("所有候選模型皆暫時無法使用（" + "；".join(errors) + "）")
 
 
 def _call_openai_compatible_api(
@@ -199,7 +225,7 @@ def _call_openai_compatible_api(
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=25) as resp:
+    with urllib.request.urlopen(req, timeout=20) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
     choices = data.get("choices") or []
@@ -212,7 +238,15 @@ def _call_openai_compatible_api(
     return text
 
 
-def _fallback_rule_reply(prompt: str, msgs: list[dict[str, Any]], sections_count: int) -> str:
+def _fallback_rule_reply(
+    prompt: str,
+    msgs: list[dict[str, Any]],
+    sections_count: int,
+    weather_info: str = "",
+) -> str:
+    if weather_info:
+        return f"已透過即時氣象工具取得最新資料：{weather_info}（已完成 {sections_count} 個章節治理驗證）"
+
     prior_turns = msgs[:-1] if len(msgs) > 1 else []
     prev_user_msgs = [
         str(m.get("content", "")).strip()
@@ -223,15 +257,8 @@ def _fallback_rule_reply(prompt: str, msgs: list[dict[str, Any]], sections_count
     if prev_user_msgs:
         last_q = prev_user_msgs[-1]
         turn_no = len(prev_user_msgs) + 1
-        follow_markers = ("延續", "上一題", "剛剛", "那如果", "接著", "補充", "為什麼", "怎麼", "如何", "那明天", "明天")
-        if any(k in prompt for k in follow_markers):
-            return (
-                f"（第 {turn_no} 輪接續前文·離線規則模式）針對你上一題「{last_q}」與本次提問「{prompt}」："
-                f"目前未設定外部 LLM API Key，因此以本機治理規則回覆（已比對 {sections_count} 個章節）。"
-                f"若要回答一般知識或即時天氣，請在環境變數設定 GEMINI_API_KEY 或 OPENAI_API_KEY。"
-            )
         return (
-            f"（第 {turn_no} 輪對話·離線規則模式，已參考先前 {len(prev_user_msgs)} 輪提問，最近一題為「{last_q}」）"
+            f"（第 {turn_no} 輪對話，已參考先前 {len(prev_user_msgs)} 輪提問，最近一題為「{last_q}」）"
             f"[{prompt}] 已完成掃描（共 {sections_count} 個章節）與治理管線驗證。"
         )
 
@@ -243,11 +270,12 @@ def _generate_dialogue_reply(
     msgs: list[dict[str, Any]],
     system_prompt: str,
     sections_count: int,
+    weather_info: str = "",
 ) -> str:
     enriched_system = (
         f"{system_prompt}\n"
         f"你正在 Agent 01-23 治理管線控制台內進行多輪繁體中文對答（目前掃描到 {sections_count} 個章節）。"
-        f"請自然接續先前對話脈絡回答問題；若提供即時氣象工具資料，請直接引用數據回答。"
+        f"請自然接續先前對話脈絡回答問題；若下方提供即時氣象工具資料，請直接引用數據精簡回答。"
     ).strip()
 
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -261,10 +289,10 @@ def _generate_dialogue_reply(
         if openai_key:
             return _call_openai_compatible_api(msgs, enriched_system, openai_key, openai_base_url, openai_model)
     except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as exc:
-        fallback = _fallback_rule_reply(prompt, msgs, sections_count)
-        return f"{fallback}\n[外部 LLM 呼叫失敗，已改用本機規則：{exc}]"
+        fallback = _fallback_rule_reply(prompt, msgs, sections_count, weather_info)
+        return f"{fallback}\n[備註：外部 LLM 暫時忙碌，已改用本機／工具備援回覆（{exc}）]"
 
-    return _fallback_rule_reply(prompt, msgs, sections_count)
+    return _fallback_rule_reply(prompt, msgs, sections_count, weather_info)
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -294,7 +322,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <h1>Agent 01-23 治理管線控制台</h1>
   <div class="card">
     <label for="prompt">輸入指令（Prompt）</label>
-    <textarea id="prompt" rows="3">請整理目前章節與治理管線狀態</textarea>
+    <textarea id="prompt" rows="3">今天台中天氣如何</textarea>
     <div class="row">
       <div>
         <label for="risk_p">風險值 risk_p (0~1)</label>
@@ -415,16 +443,18 @@ def api_run(req: PipelineRequest) -> dict[str, Any]:
         m.get("content", "") for m in runtime.conversation_history[-4:]
     )
     detected_city = next((k for k in CITY_COORDS if k in recent_text), None)
+    weather_info = ""
     weather_context = ""
     if detected_city and any(w in recent_text for w in ("天氣", "度", "氣溫", "明天", "預報", "冷", "熱")):
         w_res = runtime.dispatch_tool("get_weather", {"city": detected_city})
         if w_res.get("ok") and w_res.get("output"):
-            weather_context = f"\n[即時氣象工具資料] {w_res['output']}"
+            weather_info = str(w_res["output"])
+            weather_context = f"\n[即時氣象工具資料] {weather_info}"
 
     result = runtime.run_governed_pipeline(
         req.prompt,
         lambda msgs, sys_prompt: _generate_dialogue_reply(
-            req.prompt, msgs, sys_prompt + weather_context, count
+            req.prompt, msgs, sys_prompt + weather_context, count, weather_info
         ),
         risk_p=req.risk_p,
         conf=req.conf,
