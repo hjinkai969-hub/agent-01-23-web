@@ -54,7 +54,7 @@ def _fetch_weather(args: dict[str, Any]) -> str:
         f"&daily=temperature_2m_max,temperature_2m_min&timezone=Asia%2FTaipei&forecast_days=2"
     )
     req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
     curr = data.get("current") or {}
@@ -120,13 +120,24 @@ def _discover_gemini_models(api_key: str) -> list[str]:
         "embedding",
         "robotics",
         "computer-use",
+        "preview",
+        "exp",
     )
 
-    live_models: list[str] = []
+    preferred = [
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-pro-latest",
+    ]
+    discovered: list[str] = []
+    if env_model:
+        discovered.append(env_model)
+    discovered.extend(preferred)
+
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         for item in data.get("models") or []:
             methods = item.get("supportedGenerationMethods") or []
@@ -136,24 +147,11 @@ def _discover_gemini_models(api_key: str) -> list[str]:
             short_name = raw_name.removeprefix("models/").strip()
             lower_name = short_name.lower()
             if "gemini" in lower_name and not any(tok in lower_name for tok in blocked_tokens):
-                live_models.append(short_name)
+                discovered.append(short_name)
     except Exception:
         pass
 
-    # 讓 flash 排在前面，其次 pro，最後才是備援清單
-    live_models.sort(
-        key=lambda m: (
-            0 if "flash" in m.lower() else (1 if "pro" in m.lower() else 2),
-            m,
-        )
-    )
-
-    ordered: list[str] = []
-    if env_model:
-        ordered.append(env_model)
-    ordered.extend(live_models)
-    ordered.extend(["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-pro-latest"])
-    return list(dict.fromkeys(m for m in ordered if m))
+    return list(dict.fromkeys(m for m in discovered if m))
 
 
 def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: str) -> str:
@@ -174,9 +172,8 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
         payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
 
     errors: list[str] = []
-    for model in model_list[:8]:
+    for model in model_list[:5]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        # 每個模型最多嘗試 2 次（應付 503/429 短暫尖峰）
         for attempt in range(2):
             req = urllib.request.Request(
                 url,
@@ -185,7 +182,7 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=15) as resp:
+                with urllib.request.urlopen(req, timeout=10) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 candidates = data.get("candidates") or []
                 if not candidates:
@@ -196,7 +193,7 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
                 parts = ((cand0.get("content") or {}).get("parts")) or []
                 text = "".join(str(p.get("text", "")) for p in parts if "text" in p).strip()
                 if not text:
-                    errors.append(f"{model}: 回應為空 (finishReason={finish_reason})")
+                    errors.append(f"{model}: 回應為空 ({finish_reason})")
                     break
                 return text
             except urllib.error.HTTPError as exc:
@@ -204,18 +201,18 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
                 if exc.code in (401, 403):
                     raise RuntimeError(f"{model} -> HTTP {exc.code}: {detail[:160]}") from exc
                 if exc.code in (429, 500, 503) and attempt == 0:
-                    time.sleep(0.8)
+                    time.sleep(0.5)
                     continue
                 errors.append(f"{model} -> HTTP {exc.code}")
                 break
             except (urllib.error.URLError, TimeoutError):
                 if attempt == 0:
-                    time.sleep(0.5)
+                    time.sleep(0.4)
                     continue
                 errors.append(f"{model} -> 連線逾時")
                 break
 
-    raise RuntimeError("所有候選模型皆暫時無法使用（" + "；".join(errors) + "）")
+    raise RuntimeError("；".join(errors))
 
 
 def _call_openai_compatible_api(
@@ -247,7 +244,7 @@ def _call_openai_compatible_api(
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
     choices = data.get("choices") or []
@@ -312,7 +309,7 @@ def _generate_dialogue_reply(
             return _call_openai_compatible_api(msgs, enriched_system, openai_key, openai_base_url, openai_model)
     except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as exc:
         fallback = _fallback_rule_reply(prompt, msgs, sections_count, weather_info)
-        return f"{fallback}\n[備註：外部 LLM 暫時忙碌，已改用本機／工具備援回覆（{exc}）]"
+        return f"{fallback}\n[備註：外部 LLM 暫時忙碌，已改用備援回覆（{exc}）]"
 
     return _fallback_rule_reply(prompt, msgs, sections_count, weather_info)
 
@@ -467,10 +464,12 @@ def api_run(req: PipelineRequest) -> dict[str, Any]:
     detected_city = next((k for k in CITY_COORDS if k in recent_text), None)
     weather_info = ""
     weather_context = ""
-    if detected_city and any(w in recent_text for w in ("天氣", "度", "氣溫", "明天", "預報", "冷", "熱")):
-        w_res = runtime.dispatch_tool("get_weather", {"city": detected_city})
-        if w_res.get("ok") and w_res.get("output"):
-            weather_info = str(w_res["output"])
+    if detected_city or any(w in recent_text for w in ("天氣", "度", "氣溫", "明天", "預報", "冷", "熱")):
+        target_city = detected_city or "台中"
+        w_res = runtime.dispatch_tool("get_weather", {"city": target_city})
+        out_val = w_res.get("output") if isinstance(w_res, dict) else None
+        if out_val:
+            weather_info = str(out_val).strip("'\"")
             weather_context = f"\n[即時氣象工具資料] {weather_info}"
 
     result = runtime.run_governed_pipeline(
