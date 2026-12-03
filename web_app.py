@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import ast
+import json
+import os
 from pathlib import Path
 from typing import Any
+import urllib.error
+import urllib.request
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
@@ -36,36 +40,143 @@ class ToolRequest(BaseModel):
     args: dict[str, Any] = Field(default_factory=dict)
 
 
-def _generate_dialogue_reply(prompt: str, msgs: list[dict[str, Any]], sections_count: int) -> str:
+def _clean_messages(msgs: list[dict[str, Any]]) -> list[dict[str, str]]:
+    cleaned: list[dict[str, str]] = []
+    for m in msgs:
+        role = m.get("role")
+        content = str(m.get("content", "")).strip()
+        if role in ("user", "assistant") and content:
+            cleaned.append({"role": role, "content": content})
+    return cleaned
+
+
+def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: str) -> str:
+    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+
+    contents: list[dict[str, Any]] = []
+    for m in _clean_messages(msgs):
+        role = "model" if m["role"] == "assistant" else "user"
+        contents.append({"role": role, "parts": [{"text": m["content"]}]})
+
+    payload: dict[str, Any] = {"contents": contents}
+    if system_prompt.strip():
+        payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError("Gemini 回應中沒有 candidates")
+    parts = ((candidates[0].get("content") or {}).get("parts")) or []
+    text = "".join(str(p.get("text", "")) for p in parts).strip()
+    if not text:
+        raise RuntimeError("Gemini 回應內容為空")
+    return text
+
+
+def _call_openai_compatible_api(
+    msgs: list[dict[str, Any]],
+    system_prompt: str,
+    api_key: str,
+    base_url: str,
+    model: str,
+) -> str:
+    endpoint = base_url.rstrip("/")
+    if not endpoint.endswith("/chat/completions"):
+        endpoint = f"{endpoint}/chat/completions"
+
+    formatted_msgs: list[dict[str, str]] = []
+    if system_prompt.strip():
+        formatted_msgs.append({"role": "system", "content": system_prompt.strip()})
+    formatted_msgs.extend(_clean_messages(msgs))
+
+    payload = {
+        "model": model,
+        "messages": formatted_msgs,
+    }
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("LLM API 回應中沒有 choices")
+    msg = choices[0].get("message") or {}
+    text = str(msg.get("content", "")).strip()
+    if not text:
+        raise RuntimeError("LLM API 回應內容為空")
+    return text
+
+
+def _fallback_rule_reply(prompt: str, msgs: list[dict[str, Any]], sections_count: int) -> str:
     prior_turns = msgs[:-1] if len(msgs) > 1 else []
     prev_user_msgs = [
         str(m.get("content", "")).strip()
         for m in prior_turns
         if m.get("role") == "user" and str(m.get("content", "")).strip()
     ]
-    prev_assistant_msgs = [
-        str(m.get("content", "")).strip()
-        for m in prior_turns
-        if m.get("role") == "assistant" and str(m.get("content", "")).strip()
-    ]
 
     if prev_user_msgs:
         last_q = prev_user_msgs[-1]
         turn_no = len(prev_user_msgs) + 1
-        follow_markers = ("延續", "上一題", "剛剛", "那如果", "接著", "補充", "為什麼", "怎麼", "如何")
+        follow_markers = ("延續", "上一題", "剛剛", "那如果", "接著", "補充", "為什麼", "怎麼", "如何", "那明天", "明天")
         if any(k in prompt for k in follow_markers):
             return (
-                f"（第 {turn_no} 輪接續前文）針對你上一題「{last_q}」與本次提問「{prompt}」："
-                f"在 Agent 01-23 治理管線中，若權限沙盒或 Gate 攔截了工具呼叫，"
-                f"Pre/Post Hook 應中止未授權執行、記錄攔截原因與治理狀態（risk_p / conf），"
-                f"並將拒絕或降級原因回報主迴圈與遙測事件（已比對 {sections_count} 個章節）。"
+                f"（第 {turn_no} 輪接續前文·離線規則模式）針對你上一題「{last_q}」與本次提問「{prompt}」："
+                f"目前未設定外部 LLM API Key，因此以本機治理規則回覆（已比對 {sections_count} 個章節）。"
+                f"若要回答一般知識或即時天氣，請在環境變數設定 GEMINI_API_KEY 或 OPENAI_API_KEY。"
             )
         return (
-            f"（第 {turn_no} 輪對話，已參考先前 {len(prev_user_msgs)} 輪提問，最近一題為「{last_q}」）"
+            f"（第 {turn_no} 輪對話·離線規則模式，已參考先前 {len(prev_user_msgs)} 輪提問，最近一題為「{last_q}」）"
             f"[{prompt}] 已完成掃描（共 {sections_count} 個章節）與治理管線驗證。"
         )
 
     return f"[{prompt}] 已完成掃描（共 {sections_count} 個章節）與治理管線驗證。"
+
+
+def _generate_dialogue_reply(
+    prompt: str,
+    msgs: list[dict[str, Any]],
+    system_prompt: str,
+    sections_count: int,
+) -> str:
+    enriched_system = (
+        f"{system_prompt}\n"
+        f"你正在 Agent 01-23 治理管線控制台內進行多輪繁體中文對答（目前掃描到 {sections_count} 個章節）。"
+        f"請自然接續先前對話脈絡回答問題；若涉及即時天氣或未來預報且無即時氣象工具資料，請明確說明限制並提供一般說明。"
+    ).strip()
+
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    openai_base_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").strip()
+    openai_model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip()
+
+    try:
+        if gemini_key:
+            return _call_gemini_api(msgs, enriched_system, gemini_key)
+        if openai_key:
+            return _call_openai_compatible_api(msgs, enriched_system, openai_key, openai_base_url, openai_model)
+    except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        fallback = _fallback_rule_reply(prompt, msgs, sections_count)
+        return f"{fallback}\n[外部 LLM 呼叫失敗，已改用本機規則：{exc}]"
+
+    return _fallback_rule_reply(prompt, msgs, sections_count)
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -214,7 +325,7 @@ def api_run(req: PipelineRequest) -> dict[str, Any]:
 
     result = runtime.run_governed_pipeline(
         req.prompt,
-        lambda msgs, _sys: _generate_dialogue_reply(req.prompt, msgs, count),
+        lambda msgs, sys_prompt: _generate_dialogue_reply(req.prompt, msgs, sys_prompt, count),
         risk_p=req.risk_p,
         conf=req.conf,
         verify_budget=req.verify_budget,
