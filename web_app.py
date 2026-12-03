@@ -40,6 +40,9 @@ CITY_COORDS: dict[str, tuple[str, float, float]] = {
     "臺東": ("台東縣", 22.7972, 121.1713),
 }
 
+_WEATHER_CACHE: dict[str, tuple[float, str]] = {}
+_WEATHER_CACHE_TTL_SEC = 600
+
 
 def _fetch_weather(args: dict[str, Any]) -> str:
     city_key = str(args.get("city", "台中")).strip() or "台中"
@@ -48,29 +51,62 @@ def _fetch_weather(args: dict[str, Any]) -> str:
         return f"目前僅內建台灣主要縣市座標，找不到「{city_key}」。"
 
     label, lat, lon = matched
+    cache_key = f"{label}:{lat}:{lon}"
+    now = time.time()
+
+    cached = _WEATHER_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _WEATHER_CACHE_TTL_SEC:
+        return cached[1]
+
     url = (
         f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
         f"&current=temperature_2m,relative_humidity_2m"
         f"&daily=temperature_2m_max,temperature_2m_min&timezone=Asia%2FTaipei&forecast_days=2"
     )
-    req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=12) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
 
-    curr = data.get("current") or {}
-    daily = data.get("daily") or {}
-    dates = daily.get("time") or []
-    t_max = daily.get("temperature_2m_max") or []
-    t_min = daily.get("temperature_2m_min") or []
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Agent01-23-WebConsole/1.0"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
 
-    today_range = f"{t_min[0]}°C ~ {t_max[0]}°C" if len(t_min) > 0 and len(t_max) > 0 else "未知"
-    tomorrow_range = f"{t_min[1]}°C ~ {t_max[1]}°C" if len(t_min) > 1 and len(t_max) > 1 else "未知"
-    tomorrow_date = dates[1] if len(dates) > 1 else "明日"
+            curr = data.get("current") or {}
+            daily = data.get("daily") or {}
+            dates = daily.get("time") or []
+            t_max = daily.get("temperature_2m_max") or []
+            t_min = daily.get("temperature_2m_min") or []
 
-    return (
-        f"{label}即時氣溫：{curr.get('temperature_2m')}°C（濕度 {curr.get('relative_humidity_2m')}%）；"
-        f"今日預報區間：{today_range}；{tomorrow_date}（明天）預報區間：{tomorrow_range}。"
-    )
+            today_range = f"{t_min[0]}°C ~ {t_max[0]}°C" if len(t_min) > 0 and len(t_max) > 0 else "未知"
+            tomorrow_range = f"{t_min[1]}°C ~ {t_max[1]}°C" if len(t_min) > 1 and len(t_max) > 1 else "未知"
+            tomorrow_date = dates[1] if len(dates) > 1 else "明日"
+
+            summary = (
+                f"{label}即時氣溫：{curr.get('temperature_2m')}°C（濕度 {curr.get('relative_humidity_2m')}%）；"
+                f"今日預報區間：{today_range}；{tomorrow_date}（明天）預報區間：{tomorrow_range}。"
+            )
+            _WEATHER_CACHE[cache_key] = (now, summary)
+            return summary
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code == 429 and attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            break
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.8)
+                continue
+            break
+
+    if cached:
+        return f"{cached[1]}（因外部氣象 API 暫時限流，顯示稍早快取資料）"
+    return f"目前 {label} 氣象查詢暫時遇到流量限制（{last_exc}），請稍候再試。"
 
 
 runtime.register_tool(
@@ -124,7 +160,6 @@ def _discover_gemini_models(api_key: str) -> list[str]:
         "exp",
     )
 
-    # 把實測存在且最穩定的模型排最前面
     preferred = [
         "gemini-flash-lite-latest",
         "gemini-flash-latest",
@@ -168,7 +203,6 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
         "generationConfig": {
             "maxOutputTokens": 1024,
         },
-        # 關鍵修正：禁止模型輸出 MALFORMED_FUNCTION_CALL，強制純文字回答
         "toolConfig": {
             "functionCallingConfig": {
                 "mode": "NONE",
@@ -189,7 +223,6 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
                 method="POST",
             )
             try:
-                # 關鍵修正：放寬逾時至 25 秒，避免尖峰回應較慢被誤判逾時
                 with urllib.request.urlopen(req, timeout=25) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 candidates = data.get("candidates") or []
@@ -299,7 +332,6 @@ def _generate_dialogue_reply(
     sections_count: int,
     weather_info: str = "",
 ) -> str:
-    # 關鍵修正：不直接帶入可能含工具宣告字眼的原始 system_prompt，改用乾淨繁中系統指令 + 氣象資料
     clean_sys_lines = [
         f"你是 Agent 01-23 治理管線控制台的智慧助理（目前已掃描 {sections_count} 個專案章節）。",
         "請用自然、簡潔的繁體中文直接回答使用者的問題，並自然接續先前的多輪對話脈絡。",
@@ -353,7 +385,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <h1>Agent 01-23 治理管線控制台</h1>
   <div class="card">
     <label for="prompt">輸入指令（Prompt）</label>
-    <textarea id="prompt" rows="3">今天台中天氣如何</textarea>
+    <textarea id="prompt" rows="3" placeholder="請輸入您的指令（例如：今天台中天氣如何）"></textarea>
     <div class="row">
       <div>
         <label for="risk_p">風險值 risk_p (0~1)</label>
@@ -410,13 +442,21 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     async function runPipeline() {
+      const promptEl = document.getElementById("prompt");
+      const promptText = promptEl.value.trim();
+      if (!promptText) {
+        outEl.textContent = "請先輸入指令（Prompt）再執行。";
+        promptEl.focus();
+        return;
+      }
       outEl.textContent = "執行中...";
       const payload = {
-        prompt: document.getElementById("prompt").value,
+        prompt: promptText,
         risk_p: parseFloat(document.getElementById("risk_p").value),
         conf: parseFloat(document.getElementById("conf").value),
         verify_budget: parseInt(document.getElementById("verify_budget").value, 10),
       };
+      promptEl.value = "";
       const res = await fetch("/api/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -429,6 +469,7 @@ HTML_PAGE = """<!DOCTYPE html>
       } else if (data.state && Array.isArray(data.state.history)) {
         renderHistory(data.state.history);
       }
+      promptEl.focus();
     }
 
     async function runListSections() {
@@ -446,6 +487,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const data = await res.json();
       outEl.textContent = JSON.stringify(data, null, 2);
       renderHistory([]);
+      document.getElementById("prompt").focus();
     }
   </script>
 </body>
@@ -478,10 +520,7 @@ def api_run(req: PipelineRequest) -> dict[str, Any]:
     if detected_city or any(w in recent_text for w in ("天氣", "度", "氣溫", "明天", "預報", "冷", "熱")):
         target_city = detected_city or "台中"
         runtime.dispatch_tool("get_weather", {"city": target_city})
-        try:
-            weather_info = _fetch_weather({"city": target_city})
-        except Exception as exc:
-            weather_info = f"{target_city}氣象查詢暫時失敗（{exc}）"
+        weather_info = _fetch_weather({"city": target_city})
 
     result = runtime.run_governed_pipeline(
         req.prompt,
