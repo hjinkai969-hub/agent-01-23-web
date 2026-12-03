@@ -153,12 +153,16 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
         role = "model" if m["role"] == "assistant" else "user"
         contents.append({"role": role, "parts": [{"text": m["content"]}]})
 
-    payload: dict[str, Any] = {"contents": contents}
+    payload: dict[str, Any] = {
+        "contents": contents,
+        "generationConfig": {
+            "maxOutputTokens": 1024,
+        },
+    }
     if system_prompt.strip():
         payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
 
     errors: list[str] = []
-    # 最多嘗試前 6 個不重複候選模型，避免請求時間過長
     for idx, model in enumerate(model_list[:6]):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         req = urllib.request.Request(
@@ -174,22 +178,23 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
             if not candidates:
                 errors.append(f"{model}: 無 candidates")
                 continue
-            parts = ((candidates[0].get("content") or {}).get("parts")) or []
-            text = "".join(str(p.get("text", "")) for p in parts).strip()
+            cand0 = candidates[0] or {}
+            finish_reason = cand0.get("finishReason") or "UNKNOWN"
+            parts = ((cand0.get("content") or {}).get("parts")) or []
+            text = "".join(str(p.get("text", "")) for p in parts if "text" in p).strip()
             if not text:
-                errors.append(f"{model}: 回應為空")
+                errors.append(f"{model}: 回應為空 (finishReason={finish_reason})")
                 continue
             return text
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="ignore")
             errors.append(f"{model} -> HTTP {exc.code}")
-            # 金鑰無效或權限不足直接中止，其餘（400/404/429/500/503）全部自動切換下一個模型
             if exc.code in (401, 403):
                 raise RuntimeError(f"{model} -> HTTP {exc.code}: {detail[:160]}") from exc
             if idx < 5:
                 time.sleep(0.4)
             continue
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError):
             errors.append(f"{model} -> 連線逾時")
             continue
 
