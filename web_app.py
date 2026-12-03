@@ -110,21 +110,19 @@ def _clean_messages(msgs: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 def _discover_gemini_models(api_key: str) -> list[str]:
     env_model = os.environ.get("GEMINI_MODEL", "").strip()
-    blocked_tokens = ("tts", "audio", "image", "imagen", "veo", "live", "embedding", "robotics", "computer-use")
+    blocked_tokens = (
+        "tts",
+        "audio",
+        "image",
+        "imagen",
+        "veo",
+        "live",
+        "embedding",
+        "robotics",
+        "computer-use",
+    )
 
-    # 優先順序：明確穩定版 Flash -> 明確穩定版 Pro -> 動態探索的其他文字模型 -> alias
-    preferred_stable = [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
-        "gemini-2.0-flash-lite",
-        "gemini-2.5-pro",
-    ]
-    discovered: list[str] = []
-    if env_model:
-        discovered.append(env_model)
-    discovered.extend(preferred_stable)
-
+    live_models: list[str] = []
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
     try:
         req = urllib.request.Request(url, method="GET")
@@ -138,11 +136,24 @@ def _discover_gemini_models(api_key: str) -> list[str]:
             short_name = raw_name.removeprefix("models/").strip()
             lower_name = short_name.lower()
             if "gemini" in lower_name and not any(tok in lower_name for tok in blocked_tokens):
-                discovered.append(short_name)
+                live_models.append(short_name)
     except Exception:
         pass
 
-    return list(dict.fromkeys(m for m in discovered if m))
+    # 讓 flash 排在前面，其次 pro，最後才是備援清單
+    live_models.sort(
+        key=lambda m: (
+            0 if "flash" in m.lower() else (1 if "pro" in m.lower() else 2),
+            m,
+        )
+    )
+
+    ordered: list[str] = []
+    if env_model:
+        ordered.append(env_model)
+    ordered.extend(live_models)
+    ordered.extend(["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-pro-latest"])
+    return list(dict.fromkeys(m for m in ordered if m))
 
 
 def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: str) -> str:
@@ -163,40 +174,46 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
         payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
 
     errors: list[str] = []
-    for idx, model in enumerate(model_list[:6]):
+    for model in model_list[:8]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            candidates = data.get("candidates") or []
-            if not candidates:
-                errors.append(f"{model}: 無 candidates")
-                continue
-            cand0 = candidates[0] or {}
-            finish_reason = cand0.get("finishReason") or "UNKNOWN"
-            parts = ((cand0.get("content") or {}).get("parts")) or []
-            text = "".join(str(p.get("text", "")) for p in parts if "text" in p).strip()
-            if not text:
-                errors.append(f"{model}: 回應為空 (finishReason={finish_reason})")
-                continue
-            return text
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="ignore")
-            errors.append(f"{model} -> HTTP {exc.code}")
-            if exc.code in (401, 403):
-                raise RuntimeError(f"{model} -> HTTP {exc.code}: {detail[:160]}") from exc
-            if idx < 5:
-                time.sleep(0.4)
-            continue
-        except (urllib.error.URLError, TimeoutError):
-            errors.append(f"{model} -> 連線逾時")
-            continue
+        # 每個模型最多嘗試 2 次（應付 503/429 短暫尖峰）
+        for attempt in range(2):
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    errors.append(f"{model}: 無 candidates")
+                    break
+                cand0 = candidates[0] or {}
+                finish_reason = cand0.get("finishReason") or "UNKNOWN"
+                parts = ((cand0.get("content") or {}).get("parts")) or []
+                text = "".join(str(p.get("text", "")) for p in parts if "text" in p).strip()
+                if not text:
+                    errors.append(f"{model}: 回應為空 (finishReason={finish_reason})")
+                    break
+                return text
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="ignore")
+                if exc.code in (401, 403):
+                    raise RuntimeError(f"{model} -> HTTP {exc.code}: {detail[:160]}") from exc
+                if exc.code in (429, 500, 503) and attempt == 0:
+                    time.sleep(0.8)
+                    continue
+                errors.append(f"{model} -> HTTP {exc.code}")
+                break
+            except (urllib.error.URLError, TimeoutError):
+                if attempt == 0:
+                    time.sleep(0.5)
+                    continue
+                errors.append(f"{model} -> 連線逾時")
+                break
 
     raise RuntimeError("所有候選模型皆暫時無法使用（" + "；".join(errors) + "）")
 
@@ -445,7 +462,7 @@ def api_run(req: PipelineRequest) -> dict[str, Any]:
             pass
 
     recent_text = req.prompt + " " + " ".join(
-        m.get("content", "") for m in runtime.conversation_history[-4:]
+        str(m.get("content", "")) for m in runtime.conversation_history[-4:]
     )
     detected_city = next((k for k in CITY_COORDS if k in recent_text), None)
     weather_info = ""
