@@ -51,8 +51,20 @@ def _clean_messages(msgs: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 
 def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: str) -> str:
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    env_model = os.environ.get("GEMINI_MODEL", "").strip()
+    candidates_models = [
+        m
+        for m in [
+            env_model,
+            "gemini-2.5-flash",
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-lite",
+            "gemini-1.5-flash-latest",
+        ]
+        if m
+    ]
+    # 去除重複並保留順序
+    model_list = list(dict.fromkeys(candidates_models))
 
     contents: list[dict[str, Any]] = []
     for m in _clean_messages(msgs):
@@ -63,23 +75,34 @@ def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: st
     if system_prompt.strip():
         payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    last_err: Exception | None = None
+    for model in model_list:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            candidates = data.get("candidates") or []
+            if not candidates:
+                raise RuntimeError(f"模型 {model} 回應中沒有 candidates")
+            parts = ((candidates[0].get("content") or {}).get("parts")) or []
+            text = "".join(str(p.get("text", "")) for p in parts).strip()
+            if not text:
+                raise RuntimeError(f"模型 {model} 回應內容為空")
+            return text
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="ignore")
+            last_err = RuntimeError(f"{model} -> HTTP {exc.code}: {detail[:180]}")
+            if exc.code == 404:
+                continue
+            raise last_err from exc
 
-    candidates = data.get("candidates") or []
-    if not candidates:
-        raise RuntimeError("Gemini 回應中沒有 candidates")
-    parts = ((candidates[0].get("content") or {}).get("parts")) or []
-    text = "".join(str(p.get("text", "")) for p in parts).strip()
-    if not text:
-        raise RuntimeError("Gemini 回應內容為空")
-    return text
+    raise last_err or RuntimeError("所有 Gemini 候選模型皆回傳 404")
 
 
 def _call_openai_compatible_api(
