@@ -3,7 +3,6 @@ from __future__ import annotations
 import ast
 import json
 import os
-from pathlib import Path
 from typing import Any
 import urllib.error
 import urllib.request
@@ -21,10 +20,62 @@ runtime = AgentRuntime(
     state_dir=DEFAULT_STATE_DIR,
 )
 
+CITY_COORDS: dict[str, tuple[str, float, float]] = {
+    "台北": ("台北市", 25.0330, 121.5654),
+    "臺北": ("台北市", 25.0330, 121.5654),
+    "新北": ("新北市", 25.0120, 121.4657),
+    "桃園": ("桃園市", 24.9936, 121.3010),
+    "台中": ("台中市", 24.1477, 120.6736),
+    "臺中": ("台中市", 24.1477, 120.6736),
+    "台南": ("台南市", 22.9997, 120.2270),
+    "臺南": ("台南市", 22.9997, 120.2270),
+    "高雄": ("高雄市", 22.6273, 120.3014),
+    "南投": ("南投縣", 23.9609, 120.9719),
+}
+
+
+def _fetch_weather(args: dict[str, Any]) -> str:
+    city_key = str(args.get("city", "台中")).strip() or "台中"
+    matched = next((v for k, v in CITY_COORDS.items() if k in city_key), None)
+    if not matched:
+        return f"目前僅內建台灣主要縣市座標，找不到「{city_key}」。"
+
+    label, lat, lon = matched
+    url = (
+        f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+        f"&current=temperature_2m,relative_humidity_2m"
+        f"&daily=temperature_2m_max,temperature_2m_min&timezone=Asia%2FTaipei&forecast_days=2"
+    )
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    curr = data.get("current") or {}
+    daily = data.get("daily") or {}
+    dates = daily.get("time") or []
+    t_max = daily.get("temperature_2m_max") or []
+    t_min = daily.get("temperature_2m_min") or []
+
+    today_range = f"{t_min[0]}°C ~ {t_max[0]}°C" if len(t_min) > 0 and len(t_max) > 0 else "未知"
+    tomorrow_range = f"{t_min[1]}°C ~ {t_max[1]}°C" if len(t_min) > 1 and len(t_max) > 1 else "未知"
+    tomorrow_date = dates[1] if len(dates) > 1 else "明日"
+
+    return (
+        f"{label}即時氣溫：{curr.get('temperature_2m')}°C（濕度 {curr.get('relative_humidity_2m')}%）；"
+        f"今日預報區間：{today_range}；{tomorrow_date}（明天）預報區間：{tomorrow_range}。"
+    )
+
+
 runtime.register_tool(
     name="list_sections",
     description="列出目前專案 sections 下的章節資料夾",
     handler=lambda _args: sorted(p.name for p in (BASE_DIR / "sections").iterdir() if p.is_dir()),
+)
+
+runtime.register_tool(
+    name="get_weather",
+    description="查詢台灣主要城市即時氣溫與今明兩日預報",
+    handler=_fetch_weather,
 )
 
 
@@ -50,21 +101,33 @@ def _clean_messages(msgs: list[dict[str, Any]]) -> list[dict[str, str]]:
     return cleaned
 
 
-def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: str) -> str:
+def _discover_gemini_models(api_key: str) -> list[str]:
     env_model = os.environ.get("GEMINI_MODEL", "").strip()
-    candidates_models = [
-        m
-        for m in [
-            env_model,
-            "gemini-2.5-flash",
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-lite",
-            "gemini-1.5-flash-latest",
-        ]
-        if m
-    ]
-    # 去除重複並保留順序
-    model_list = list(dict.fromkeys(candidates_models))
+    discovered: list[str] = [env_model] if env_model else []
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for item in data.get("models") or []:
+            methods = item.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            raw_name = str(item.get("name", ""))
+            short_name = raw_name.removeprefix("models/").strip()
+            if "gemini" in short_name and "embedding" not in short_name:
+                discovered.append(short_name)
+    except Exception:
+        pass
+
+    discovered.extend(["gemini-2.5-flash", "gemini-2.0-flash"])
+    unique = list(dict.fromkeys(m for m in discovered if m))
+    unique.sort(key=lambda m: (0 if "flash" in m else 1))
+    return unique
+
+
+def _call_gemini_api(msgs: list[dict[str, Any]], system_prompt: str, api_key: str) -> str:
+    model_list = _discover_gemini_models(api_key)
 
     contents: list[dict[str, Any]] = []
     for m in _clean_messages(msgs):
@@ -182,7 +245,7 @@ def _generate_dialogue_reply(
     enriched_system = (
         f"{system_prompt}\n"
         f"你正在 Agent 01-23 治理管線控制台內進行多輪繁體中文對答（目前掃描到 {sections_count} 個章節）。"
-        f"請自然接續先前對話脈絡回答問題；若涉及即時天氣或未來預報且無即時氣象工具資料，請明確說明限制並提供一般說明。"
+        f"請自然接續先前對話脈絡回答問題；若提供即時氣象工具資料，請直接引用數據回答。"
     ).strip()
 
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -346,9 +409,21 @@ def api_run(req: PipelineRequest) -> dict[str, Any]:
         except (ValueError, SyntaxError):
             pass
 
+    recent_text = req.prompt + " " + " ".join(
+        m.get("content", "") for m in runtime.conversation_history[-4:]
+    )
+    detected_city = next((k for k in CITY_COORDS if k in recent_text), None)
+    weather_context = ""
+    if detected_city and any(w in recent_text for w in ("天氣", "度", "氣溫", "明天", "預報", "冷", "熱")):
+        w_res = runtime.dispatch_tool("get_weather", {"city": detected_city})
+        if w_res.get("ok") and w_res.get("output"):
+            weather_context = f"\n[即時氣象工具資料] {w_res['output']}"
+
     result = runtime.run_governed_pipeline(
         req.prompt,
-        lambda msgs, sys_prompt: _generate_dialogue_reply(req.prompt, msgs, sys_prompt, count),
+        lambda msgs, sys_prompt: _generate_dialogue_reply(
+            req.prompt, msgs, sys_prompt + weather_context, count
+        ),
         risk_p=req.risk_p,
         conf=req.conf,
         verify_budget=req.verify_budget,
