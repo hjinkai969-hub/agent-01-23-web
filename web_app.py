@@ -36,6 +36,38 @@ class ToolRequest(BaseModel):
     args: dict[str, Any] = Field(default_factory=dict)
 
 
+def _generate_dialogue_reply(prompt: str, msgs: list[dict[str, Any]], sections_count: int) -> str:
+    prior_turns = msgs[:-1] if len(msgs) > 1 else []
+    prev_user_msgs = [
+        str(m.get("content", "")).strip()
+        for m in prior_turns
+        if m.get("role") == "user" and str(m.get("content", "")).strip()
+    ]
+    prev_assistant_msgs = [
+        str(m.get("content", "")).strip()
+        for m in prior_turns
+        if m.get("role") == "assistant" and str(m.get("content", "")).strip()
+    ]
+
+    if prev_user_msgs:
+        last_q = prev_user_msgs[-1]
+        turn_no = len(prev_user_msgs) + 1
+        follow_markers = ("延續", "上一題", "剛剛", "那如果", "接著", "補充", "為什麼", "怎麼", "如何")
+        if any(k in prompt for k in follow_markers):
+            return (
+                f"（第 {turn_no} 輪接續前文）針對你上一題「{last_q}」與本次提問「{prompt}」："
+                f"在 Agent 01-23 治理管線中，若權限沙盒或 Gate 攔截了工具呼叫，"
+                f"Pre/Post Hook 應中止未授權執行、記錄攔截原因與治理狀態（risk_p / conf），"
+                f"並將拒絕或降級原因回報主迴圈與遙測事件（已比對 {sections_count} 個章節）。"
+            )
+        return (
+            f"（第 {turn_no} 輪對話，已參考先前 {len(prev_user_msgs)} 輪提問，最近一題為「{last_q}」）"
+            f"[{prompt}] 已完成掃描（共 {sections_count} 個章節）與治理管線驗證。"
+        )
+
+    return f"[{prompt}] 已完成掃描（共 {sections_count} 個章節）與治理管線驗證。"
+
+
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
@@ -50,6 +82,12 @@ HTML_PAGE = """<!DOCTYPE html>
     .row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.75rem; }
     button { margin-top: 1rem; padding: 0.6rem 1rem; border: none; border-radius: 6px; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; }
     button.secondary { background: #475569; margin-left: 0.5rem; }
+    .chat-list { display: flex; flex-direction: column; gap: 0.6rem; margin-top: 0.75rem; }
+    .msg { padding: 0.7rem 0.9rem; border-radius: 8px; line-height: 1.5; white-space: pre-wrap; }
+    .msg.user { background: #eff6ff; border: 1px solid #bfdbfe; align-self: flex-end; max-width: 85%; }
+    .msg.assistant { background: #f1f5f9; border: 1px solid #cbd5e1; align-self: flex-start; max-width: 85%; }
+    .msg-role { font-size: 0.8rem; font-weight: 700; color: #334155; margin-bottom: 0.2rem; }
+    .empty-hint { color: #64748b; font-size: 0.9rem; margin-top: 0.5rem; }
     pre { background: #0f172a; color: #e2e8f0; padding: 1rem; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; }
   </style>
 </head>
@@ -77,11 +115,42 @@ HTML_PAGE = """<!DOCTYPE html>
     <button class="secondary" onclick="resetState()">重置狀態</button>
   </div>
   <div class="card">
+    <strong>對話紀錄</strong>
+    <div id="chat-log" class="chat-list">
+      <div class="empty-hint">尚未開始對話，輸入指令並點擊「執行治理管線」即可開始對答。</div>
+    </div>
+  </div>
+  <div class="card">
     <strong>執行輸出</strong>
     <pre id="output">尚未執行</pre>
   </div>
   <script>
     const outEl = document.getElementById("output");
+    const chatEl = document.getElementById("chat-log");
+
+    function renderHistory(history) {
+      if (!Array.isArray(history) || history.length === 0) {
+        chatEl.innerHTML = '<div class="empty-hint">尚未開始對話，輸入指令並點擊「執行治理管線」即可開始對答。</div>';
+        return;
+      }
+      chatEl.innerHTML = "";
+      for (const item of history) {
+        const role = item.role === "assistant" ? "assistant" : "user";
+        const label = role === "assistant" ? "Agent" : "你";
+        const box = document.createElement("div");
+        box.className = `msg ${role}`;
+        const title = document.createElement("div");
+        title.className = "msg-role";
+        title.textContent = label;
+        const body = document.createElement("div");
+        body.textContent = item.content ?? "";
+        box.appendChild(title);
+        box.appendChild(body);
+        chatEl.appendChild(box);
+      }
+      chatEl.scrollTop = chatEl.scrollHeight;
+    }
+
     async function runPipeline() {
       outEl.textContent = "執行中...";
       const payload = {
@@ -95,8 +164,15 @@ HTML_PAGE = """<!DOCTYPE html>
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      outEl.textContent = JSON.stringify(await res.json(), null, 2);
+      const data = await res.json();
+      outEl.textContent = JSON.stringify(data, null, 2);
+      if (Array.isArray(data.history)) {
+        renderHistory(data.history);
+      } else if (data.state && Array.isArray(data.state.history)) {
+        renderHistory(data.state.history);
+      }
     }
+
     async function runListSections() {
       outEl.textContent = "呼叫工具中...";
       const res = await fetch("/api/tool", {
@@ -106,9 +182,12 @@ HTML_PAGE = """<!DOCTYPE html>
       });
       outEl.textContent = JSON.stringify(await res.json(), null, 2);
     }
+
     async function resetState() {
       const res = await fetch("/api/reset", { method: "POST" });
-      outEl.textContent = JSON.stringify(await res.json(), null, 2);
+      const data = await res.json();
+      outEl.textContent = JSON.stringify(data, null, 2);
+      renderHistory([]);
     }
   </script>
 </body>
@@ -135,7 +214,7 @@ def api_run(req: PipelineRequest) -> dict[str, Any]:
 
     result = runtime.run_governed_pipeline(
         req.prompt,
-        lambda _msgs, _sys: f"[{req.prompt}] 已完成掃描（共 {count} 個章節）與治理管線驗證。",
+        lambda msgs, _sys: _generate_dialogue_reply(req.prompt, msgs, count),
         risk_p=req.risk_p,
         conf=req.conf,
         verify_budget=req.verify_budget,

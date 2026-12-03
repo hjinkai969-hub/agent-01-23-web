@@ -18,6 +18,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_STATE_DIR = Path(os.environ.get("AGENT_STATE_DIR", str(BASE_DIR / ".agent_state")))
+MAX_HISTORY_MESSAGES = 20
 
 
 @contextlib.contextmanager
@@ -187,6 +188,7 @@ class AgentRuntime:
         self.registry = self.tools_mod.Registry() if self.tools_mod and hasattr(self.tools_mod, "Registry") else None
         self.hooks = self.hooks_mod.Hooks() if self.hooks_mod and hasattr(self.hooks_mod, "Hooks") else None
         self.audit_log: list[str] = []
+        self.conversation_history: list[dict[str, Any]] = []
 
         self.telemetry = self.tel_mod.Telemetry() if self.tel_mod and hasattr(self.tel_mod, "Telemetry") else None
         self.cost_tracker = (
@@ -233,6 +235,11 @@ class AgentRuntime:
             except TypeError:
                 return None
 
+    def _append_history(self, role: str, content: str) -> None:
+        self.conversation_history.append({"role": role, "content": content})
+        if len(self.conversation_history) > MAX_HISTORY_MESSAGES:
+            self.conversation_history = self.conversation_history[-MAX_HISTORY_MESSAGES:]
+
     def reset_session_config(self) -> None:
         snap = copy.deepcopy(self._initial_snapshot)
         self.session.mode = snap["mode"]
@@ -240,6 +247,7 @@ class AgentRuntime:
         self.session.cwd = Path(snap["cwd"])
         self.audit_log.clear()
         self.events.clear()
+        self.conversation_history.clear()
 
     def register_tool(
         self,
@@ -318,7 +326,13 @@ class AgentRuntime:
             if recalled:
                 prompt_text = f"<system-reminder>\n{recalled}\n</system-reminder>\n\n{user_text}"
 
-        messages: list[dict[str, Any]] = [{"role": "user", "content": prompt_text}]
+        messages: list[dict[str, Any]] = [
+            {"role": m["role"], "content": m["content"]}
+            for m in self.conversation_history
+            if m.get("role") in ("user", "assistant") and m.get("content") is not None
+        ]
+        messages.append({"role": "user", "content": prompt_text})
+
         if self.ctx_mod and hasattr(self.ctx_mod, "manage"):
             messages = self.ctx_mod.manage(messages)
 
@@ -332,10 +346,17 @@ class AgentRuntime:
         else:
             reply = _call_model()
 
-        messages.append({"role": "assistant", "content": reply})
+        reply_str = str(reply)
+        self._append_history("user", user_text)
+        self._append_history("assistant", reply_str)
+
+        turn_pair = [
+            {"role": "user", "content": prompt_text},
+            {"role": "assistant", "content": reply_str},
+        ]
         if self.mem_store is not None and hasattr(self.mem_store, "write"):
-            self.mem_store.write(messages)
-        return str(reply)
+            self.mem_store.write(turn_pair)
+        return reply_str
 
     def run_governed_pipeline(
         self,
@@ -418,9 +439,13 @@ class AgentRuntime:
                     s.update(_evaluate_node(s))
             final_state = s
 
+        history_snapshot = copy.deepcopy(self.conversation_history)
+        final_state["history"] = history_snapshot
+
         return {
             "trace": trace,
             "state": final_state,
+            "history": history_snapshot,
             "events": list(self.events),
             "total_cost": _extract_cost(self.cost_tracker),
         }
@@ -451,11 +476,26 @@ def run_self_checks() -> None:
         )
         assert governed["trace"] == ["gate", "verify", "evaluate"]
 
+        followup = runtime.run_governed_pipeline(
+            "延續上一題，若權限沙盒攔截了工具呼叫，Hook 應該如何處理並回報？",
+            lambda msgs, _sys: (
+                f"接續前文（共 {len(msgs)} 則訊息）：由 Hook 攔截後記錄拒絕原因並回報。"
+                if len(msgs) > 1
+                else "單輪回覆"
+            ),
+            risk_p=0.05,
+            conf=0.95,
+            verify_budget=2,
+        )
+        assert len(followup["history"]) == 4
+
         runtime.reset_session_config()
         assert runtime.events == []
+        assert runtime.conversation_history == []
 
         print("圖執行軌跡：", governed["trace"])
         print("最終回覆：", governed["state"].get("reply"))
+        print("對話輪數：", len(followup["history"]))
         print("遙測事件：", governed["events"])
         print("累計成本：", governed["total_cost"])
         print("自我檢查：通過")
