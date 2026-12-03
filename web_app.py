@@ -385,7 +385,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <h1>Agent 01-23 治理管線控制台</h1>
   <div class="card">
     <label for="prompt">輸入指令（Prompt）</label>
-    <textarea id="prompt" rows="3" placeholder="請輸入您的指令（例如：今天台中天氣如何）"></textarea>
+    <textarea id="prompt" rows="3" autocomplete="off" autocorrect="off" placeholder="請輸入您的指令（例如：今天台中天氣如何）"></textarea>
     <div class="row">
       <div>
         <label for="risk_p">風險值 risk_p (0~1)</label>
